@@ -24,13 +24,19 @@ class SaveWEBM(io.ComfyNode):
                 io.Combo.Input("codec", options=["vp9", "av1"]),
                 io.Float.Input("fps", default=24.0, min=0.01, max=1000.0, step=0.01),
                 io.Float.Input("crf", default=32.0, min=0, max=63.0, step=1, tooltip="Higher crf means lower quality with a smaller file size, lower crf means higher quality higher filesize."),
+                io.Mask.Input(
+                    "mask",
+                    optional=True,
+                    tooltip="Optional per-frame transparency, saved as an alpha channel. Follows the "
+                    "Load Image convention (1 = transparent). Alpha is only supported with the vp9 codec.",
+                ),
             ],
             hidden=[io.Hidden.prompt, io.Hidden.extra_pnginfo],
             is_output_node=True,
         )
 
     @classmethod
-    def execute(cls, images, codec, fps, filename_prefix, crf) -> io.NodeOutput:
+    def execute(cls, images, codec, fps, filename_prefix, crf, mask=None) -> io.NodeOutput:
         full_output_folder, filename, counter, subfolder, filename_prefix = folder_paths.get_save_image_path(
             filename_prefix, folder_paths.get_output_directory(), images[0].shape[1], images[0].shape[0]
         )
@@ -45,18 +51,37 @@ class SaveWEBM(io.ComfyNode):
             for x in cls.hidden.extra_pnginfo:
                 container.metadata[x] = json.dumps(cls.hidden.extra_pnginfo[x])
 
+        save_alpha = mask is not None and codec == "vp9"
+        if mask is not None and not save_alpha:
+            raise ValueError("SaveWEBM: an alpha mask was provided but it is only supported with the vp9 codec.")
+
         codec_map = {"vp9": "libvpx-vp9", "av1": "libsvtav1"}
         stream = container.add_stream(codec_map[codec], rate=Fraction(round(fps * 1000), 1000))
         stream.width = images.shape[-2]
         stream.height = images.shape[-3]
-        stream.pix_fmt = "yuv420p10le" if codec == "av1" else "yuv420p"
+        stream.pix_fmt = "yuva420p" if save_alpha else ("yuv420p10le" if codec == "av1" else "yuv420p")
         stream.bit_rate = 0
         stream.options = {'crf': str(crf)}
         if codec == "av1":
             stream.options["preset"] = "6"
 
-        for frame in images:
-            frame = av.VideoFrame.from_ndarray(torch.clamp(frame[..., :3] * 255, min=0, max=255).to(device=torch.device("cpu"), dtype=torch.uint8).numpy(), format="rgb24")
+        if save_alpha:
+            alpha = 1.0 - mask
+            if alpha.ndim == 2:
+                alpha = alpha.unsqueeze(0)
+            if alpha.shape[-2:] != (images.shape[-3], images.shape[-2]):
+                alpha = torch.nn.functional.interpolate(
+                    alpha.unsqueeze(1), size=(images.shape[-3], images.shape[-2]), mode="bilinear", align_corners=False
+                ).squeeze(1)
+
+        for i, frame in enumerate(images):
+            rgb = torch.clamp(frame[..., :3] * 255, min=0, max=255).to(device=torch.device("cpu"), dtype=torch.uint8)
+            if save_alpha:
+                a = torch.clamp(alpha[min(i, alpha.shape[0] - 1)] * 255, min=0, max=255).to(device=torch.device("cpu"), dtype=torch.uint8)
+                rgba = torch.cat([rgb, a.unsqueeze(-1)], dim=-1).numpy()
+                frame = av.VideoFrame.from_ndarray(rgba, format="rgba").reformat(format="yuva420p")
+            else:
+                frame = av.VideoFrame.from_ndarray(rgb.numpy(), format="rgb24")
             for packet in stream.encode(frame):
                 container.mux(packet)
         container.mux(stream.encode())
