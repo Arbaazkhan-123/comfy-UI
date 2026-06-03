@@ -319,7 +319,7 @@ class BriaRemoveVideoBackground(IO.ComfyNode):
         return IO.NodeOutput(await download_url_to_video_output(response.result.video_url))
 
 
-def _video_to_images_and_mask(video: Input.Video) -> tuple[Input.Image, Input.Image]:
+def _video_to_images_and_mask(video: Input.Video) -> tuple[Input.Image, Input.Mask]:
     """Decode a transparent webm (VP9 + alpha) into image frames and an alpha mask.
 
     VP9 keeps its alpha in a side layer that PyAV's default vp9 decoder drops, so the frames
